@@ -1,0 +1,169 @@
+import requests
+from bs4 import BeautifulSoup
+from datetime import datetime, timedelta
+import csv
+import time
+import random
+import re
+
+# ================= Configuration =================
+BASE_URL = "https://jobs.birlasoft.com"
+LIST_URL = "https://jobs.birlasoft.com/go/India/684744/?q=&sortColumn=referencedate&sortDirection=desc"
+
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
+}
+
+# Since the website shows 2026 dates, I set it to 365 days. 
+# Change to 7 if you strictly want the last 7 days (but it will be empty based on the site's current data).
+DAYS_BACK = 365 
+CUTOFF_DATE = datetime.now() - timedelta(days=DAYS_BACK)
+
+OUTPUT_CSV = "birlasoft_india_jobs_final.csv"
+
+def parse_date(date_str):
+    try:
+        return datetime.strptime(date_str.strip(), "%d-%b-%y")
+    except ValueError:
+        try:
+            return datetime.strptime(date_str.strip(), "%b %d, %Y")
+        except ValueError:
+            return None
+
+def get_job_links_from_list_page(max_pages=2):
+    all_jobs_meta = []
+    
+    for page in range(1, max_pages + 1):
+        page_url = LIST_URL if page == 1 else f"https://jobs.birlasoft.com/go/India/684744/{(page-1)*25}/?q=&sortColumn=referencedate&sortDirection=desc"
+        
+        print(f"Scraping list page {page}...")
+        try:
+            resp = requests.get(page_url, headers=HEADERS, timeout=30)
+            soup = BeautifulSoup(resp.content, "html.parser")
+            
+            rows = soup.select("table tbody tr")
+            if not rows: break
+            
+            for row in rows:
+                link_tag = row.select_one("a[href*='/job/']")
+                if not link_tag: continue
+                
+                full_link = BASE_URL + link_tag.get("href") if link_tag.get("href").startswith("/") else link_tag.get("href")
+                
+                cells = row.find_all("td")
+                if len(cells) < 3: continue
+                
+                raw_title = cells[0].get_text(strip=True)
+                # Clean title (remove everything after the first ' - ')
+                title = raw_title.split(" - ")[0] if " - " in raw_title else raw_title
+                
+                location = cells[2].get_text(strip=True) if len(cells) > 2 else "INDIA"
+                date_str = cells[3].get_text(strip=True) if len(cells) > 3 else ""
+                
+                if "INDIA" not in location.upper(): continue
+                
+                job_date = parse_date(date_str)
+                if job_date is None or job_date < CUTOFF_DATE: continue
+                
+                all_jobs_meta.append({
+                    "title": title,
+                    "location": location,
+                    "date": date_str,
+                    "link": full_link
+                })
+        except Exception as e:
+            print(f"Error: {e}")
+            break
+    return all_jobs_meta
+
+def get_job_detail(job_url):
+    try:
+        resp = requests.get(job_url, headers=HEADERS, timeout=30)
+        soup = BeautifulSoup(resp.content, "html.parser")
+        
+        # Based on your screenshot, the details are strictly structured.
+        
+        # 1. Extract Location from the left panel
+        location = "INDIA"
+        loc_label = soup.find(string=re.compile(r'Location:', re.I))
+        if loc_label and loc_label.parent:
+            location = loc_label.parent.get_text(strip=True).replace("Location:", "").strip()
+            # If the location spans multiple lines, just take the first part
+            location = location.split('\n')[0].strip()
+
+        # 2. Extract Description block
+        description_text = ""
+        desc_label = soup.find(string=re.compile(r'Description:', re.I))
+        if desc_label:
+            # Find the container holding the text
+            desc_div = desc_label.find_parent('div')
+            if desc_div:
+                # Get text, separate by newline
+                full_desc = desc_div.get_text(separator="\n", strip=True)
+                # Clean up the text by removing the label
+                description_text = full_desc.replace("Description:", "").strip()
+            else:
+                # Fallback if div not found
+                description_text = soup.get_text(separator="\n", strip=True)
+
+        # 3. Extract Experience using Regex from the Description text
+        # Looking for "Experience - 6-12 Years"
+        experience = "Not specified"
+        exp_match = re.search(r'Experience\s*[-:]?\s*([\d\-\s\+]+(?:Years?|yrs?))', description_text, re.IGNORECASE)
+        if exp_match:
+            experience = exp_match.group(1).strip()
+
+        # 4. Skills (Birlasoft website doesn't have a separate skills section, so we extract common tech keywords from the description)
+        skills = "Not specified"
+        skill_keywords = ["Python", "SQL", "PySpark", "Databricks", "Azure", "AWS", "Spark", "Kafka", "Snowflake", "Tableau", "Power BI", "Java", "Scala", "ETL", "ELT", "Data Factory", "Synapse", "Delta Lake", "Product Management", "PDLC"]
+        found_skills = [kw for kw in skill_keywords if kw.lower() in description_text.lower()]
+        if found_skills:
+            skills = ", ".join(found_skills[:8]) # Limit to top 8
+
+        return {
+            "experience": experience,
+            "skills": skills,
+            "description": description_text,
+            "detail_location": location
+        }
+    except Exception as e:
+        print(f"Error fetching details: {e}")
+        return {"experience": "", "skills": "", "description": "", "detail_location": ""}
+
+def main():
+    print(f"Scraping Birlasoft (Days back: {DAYS_BACK})...")
+    jobs_meta = get_job_links_from_list_page(max_pages=2) 
+    
+    if not jobs_meta:
+        print("No jobs found. Try increasing DAYS_BACK.")
+        return
+        
+    final_data = []
+    for idx, job in enumerate(jobs_meta, 1):
+        print(f"[{idx}/{len(jobs_meta)}] Fetching: {job['title']}")
+        detail = get_job_detail(job["link"])
+        
+        # Use the detailed location if found, else the list page location
+        final_location = detail["detail_location"] if detail["detail_location"] else job["location"]
+        
+        final_data.append({
+            "Title": job["title"],
+            "Location": final_location,
+            "Posted Date": job["date"],
+            "Experience": detail["experience"],
+            "Skills": detail["skills"],
+            "Description": detail["description"],
+            "Link": job["link"]
+        })
+        time.sleep(random.uniform(1, 2))
+    
+    with open(OUTPUT_CSV, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=["Title", "Location", "Posted Date", "Experience", "Skills", "Description", "Link"])
+        writer.writeheader()
+        writer.writerows(final_data)
+    
+    print(f"\nDone! Saved {len(final_data)} clean records to {OUTPUT_CSV}")
+
+if __name__ == "__main__":
+    main()
