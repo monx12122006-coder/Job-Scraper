@@ -1,53 +1,38 @@
 """
-Combined India job scraper  ->  Capgemini + Hexaware + PwC + Tech Mahindra + Birlasoft
-===========================================================================
-One file, one common set of columns, one merged output.
+Combined job scraper  ->  Capgemini + Hexaware + PwC + Birlasoft + eClerx
+=========================================================================
+All settings live in config.py. Edit config.py, then run:
 
-Output files (created next to this script):
-    capgemini_jobs.csv, hexaware_jobs.csv, pwc_jobs.csv, techmahindra_jobs.csv,
-    birlasoft_jobs.csv
-    all_jobs.csv            <- all five merged (this is the one to load into SQL)
+    python job_scraper.py
 
-Common columns:
-    source, keyword, job_id, title, location, min_experience, max_experience,
-    skills, posted_date, job_link, description
+No questions are asked in the terminal.
+
+Output files (in config.OUTPUT_DIR):
+    capgemini_jobs.csv, hexaware_jobs.csv, pwc_jobs.csv, birlasoft_jobs.csv,
+    eclerx_jobs.csv
+    all_jobs.csv            <- all five merged
+    jobs.db                 <- SQLite database, table "jobs"
 
 Setup (run once):
     pip install playwright beautifulsoup4 pandas requests
     playwright install chromium
 
-This is ONE standalone file - the old per-company scripts are not needed any more.
-
-Run (it asks you 3 questions: company, job role, how many days):
-    python job_scraper.py
-        Company (PwC / Tech Mahindra / Capgemini / Hexaware / Birlasoft / all): pwc
-        Job role / keyword: data engineer
-        How many days back? (7 = last 7 days, Enter = all jobs): 7
-
-Or skip the questions:
-    python job_scraper.py -c pwc -k "data engineer" -d 7      # last 7 days
-    python job_scraper.py -c pwc -k "data engineer" -d 0      # all days, no date limit
-    python job_scraper.py -c "tech mahindra" -k "python, java"    # several keywords
-    python job_scraper.py -c capgemini -k "data engineer" --limit 5   # quick test
-Only the company you choose is scraped ("all" runs all five).
-
-Every matching job is saved to BOTH:
-    * CSV  -> <site>_jobs.csv and all_jobs.csv
-    * SQL  -> jobs.db (SQLite), table "jobs"
+Optional one-off overrides (config.py is still the main place for settings):
+    python job_scraper.py -c pwc -k "data engineer" -d 7 --limit 5
 
 Re-running is safe: jobs already saved are skipped (resume support).
 
 How the file is organised
-    1. CONFIG          - everything you may want to change
+    1. SETTINGS        - read from config.py
     2. HELPERS         - small shared functions (cleaning, dates, experience, browser)
     3. Store           - reads / appends / dedupes one CSV per site
     4. Scraper classes - one class per website (each one only has to implement run())
-    5. main()          - runs the chosen scrapers, then merges everything
+    5. Database        - SQLite storage
+    6. main()          - checks config, runs the chosen scrapers, merges everything
 """
 
 import argparse
 import difflib
-import hashlib
 import html
 import json
 import os
@@ -65,76 +50,32 @@ from bs4 import BeautifulSoup
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
-# =============================== 1. CONFIG ===============================
-# ---- search / filters (the keyword itself is typed when you run the program) ----
-KEYWORDS = []                    # filled at runtime from your input - do not edit here
-MATCH_DESCRIPTION = True         # also look for the keyword inside the job description
-KEEP_IF_NO_DATE = True           # keep jobs whose posted date is unknown
-INDIA_ONLY = True                # drop PwC / Hexaware jobs whose country is not India
+# ============================ 1. SETTINGS ================================
+# Everything comes from config.py - edit that file, not this one.
+from config import (
+    COUNTRY, COUNTRY_CODES, COUNTRY_ONLY,
+    SELECTED_COMPANIES,
+    KEYWORDS as CONFIG_KEYWORDS, MATCH_DESCRIPTION,
+    DAYS_BACK, KEEP_IF_NO_DATE,
+    EXCLUDE_KEYWORDS, CITIES, MY_EXPERIENCE_YEARS, KEEP_IF_NO_EXPERIENCE,
+    MAX_JOBS_PER_COMPANY, AUTO_RETRY_WITH_SUGGESTION,
+    HEADLESS, MIN_DELAY, MAX_DELAY, RETRIES, PAGE_LOAD_TIMEOUT_MS, USER_AGENT,
+    OUTPUT_DIR, MERGED_CSV, SAVE_TO_SQL, DB_PATH, DB_TABLE, COLUMNS,
+    CAPGEMINI, PWC, HEXAWARE, ECLERX, BIRLASOFT,
+)
 
-# ---- browser / politeness ----
-HEADLESS = True                  # False = watch the browser (useful for debugging)
-MIN_DELAY, MAX_DELAY = 1.5, 3.5  # random pause between requests (seconds)
-RETRIES = 3
-USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-              "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+KEYWORDS = []      # runtime list, filled in main() from config.KEYWORDS (do not edit here)
 
-# ---- output ----
-MERGED_CSV = "all_jobs.csv"
-DB_PATH = "jobs.db"              # SQLite database file (created automatically)
-DB_TABLE = "jobs"
-COLUMNS = ["source", "keyword", "job_id", "title", "location", "min_experience", "max_experience",
-           "skills", "posted_date", "job_link", "description"]
 
-# ---- per-site settings ----
-CAPGEMINI = {
-    "api_url": "https://www.capgemini.com/wp-json/macs/v1/jobs",
-    "country": "in-en",
-    "page_size": 11,
-    "search_param": "search",    # API parameter for the keyword (None = fetch all, filter locally)
-}
-PWC = {
-    # If the site ignores "qcountry", set Country = India on the site, copy the
-    # address-bar URL and paste it here.
-    "search_url": "https://jobs-ta.pwc.com/global/en/search-results?qcountry=India",
-    "days_back": 30,             # None = no date filter
-    "page_size": 10,
-    "max_pages": 5,
-}
-HEXAWARE = {
-    "search_url": ("https://fa-etqo-saasfaprod1.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience"
-                   "/en/sites/CX_1/jobs?location=India&locationId=300000000446279"
-                   "&locationLevel=country&mode=location"),
-    "days_back": 30,
-    "page_size": 10,
-    "max_pages": 5,
-}
-TECHMAHINDRA = {
-    "start_urls": [
-        "https://careers.techmahindra.com/",                         # home: recent jobs
-        "https://careers.techmahindra.com/CurrentOpportunity.aspx",  # IT full list
-    ],
-    "detail_url": "https://careers.techmahindra.com/JobDetails.aspx",
-    "fetch_details": True,       # open each job to get the Job Summary (slow but complete)
-    "max_pages": 300,
-    "headless": False,           # this site worked only with a visible browser before
-}
-BIRLASOFT = {
-    # birlasoft.com/careers has no job list; its "Search Jobs" button opens this
-    # SAP SuccessFactors portal, so that is the site we scrape (plain requests, no browser).
-    "base_url": "https://jobs.birlasoft.com",
-    "list_url": "https://jobs.birlasoft.com/go/India/684744/",   # India-only job list
-    "days_back": 7,              # only last 7 days (None = no date limit)
-    "page_size": 25,             # the site shows 25 jobs per list page
-    "max_pages": 40,             # safety cap
-    "delay": 1,                  # seconds between requests
-}
+def out_path(filename):
+    """Put an output file inside OUTPUT_DIR ("" = current folder)."""
+    return os.path.join(OUTPUT_DIR, filename) if OUTPUT_DIR else filename
 # ========================================================================
 
 
 # =============================== 2. HELPERS =============================
 class LimitReached(Exception):
-    """Raised by emit() when --limit new jobs have been collected."""
+    """Raised by emit() when MAX_JOBS_PER_COMPANY new jobs have been collected."""
 
 
 def pause():
@@ -178,12 +119,31 @@ def is_recent(posted, days_back):
     return d >= date.today() - timedelta(days=days_back)
 
 
-def is_india(countries, location_text):
-    """True if the job is in India. Unknown location -> keep it (cannot tell)."""
+def is_country(countries, location_text):
+    """True if the job is in COUNTRY. Unknown location -> keep it (cannot tell)."""
+    wanted = {COUNTRY.lower()} | {str(c).lower() for c in COUNTRY_CODES}
     codes = {str(c).strip().lower() for c in countries if c}
     if codes:
-        return bool(codes & {"in", "ind", "india"})
-    return (not location_text) or "india" in location_text.lower()
+        return bool(codes & wanted)
+    return (not location_text) or COUNTRY.lower() in location_text.lower()
+
+
+def matches_city(location_text):
+    """True if the location is one of CITIES (or CITIES is switched off)."""
+    if not CITIES:
+        return True
+    low = (location_text or "").lower()
+    return any(w.lower() in low for words in CITIES.values() for w in words)
+
+
+def experience_ok(min_experience):
+    """True if the job's minimum experience is within MY_EXPERIENCE_YEARS."""
+    if MY_EXPERIENCE_YEARS is None:
+        return True
+    value = str(min_experience or "").strip()
+    if not value.isdigit():
+        return KEEP_IF_NO_EXPERIENCE
+    return int(value) <= MY_EXPERIENCE_YEARS
 
 
 VOCAB = set()      # every word seen in job titles/skills (used for "did you mean")
@@ -216,9 +176,9 @@ def has_sequence(seq, sub):
 
 def find_keyword(title="", skills="", description=""):
     """
-    Return the first typed keyword found in the job text, or None if nothing matches.
+    Return the first keyword found in the job text, or None if nothing matches.
     Whole words, any word ending ('engineer' also finds 'Engineers' / 'Engineering').
-    No keywords typed at all -> everything matches (returns "").
+    No keywords at all -> everything matches (returns "").
     """
     if not KEYWORDS:
         return ""
@@ -229,6 +189,14 @@ def find_keyword(title="", skills="", description=""):
         if any(has_sequence(part, want) for part in parts):
             return kw
     return None
+
+
+def is_excluded(title):
+    """True if the job title contains one of EXCLUDE_KEYWORDS (same word matching as keywords)."""
+    if not EXCLUDE_KEYWORDS:
+        return False
+    words = [stem(t) for t in tokens(title)]
+    return any(has_sequence(words, [stem(t) for t in tokens(x)]) for x in EXCLUDE_KEYWORDS)
 
 
 def suggest_keywords():
@@ -297,7 +265,7 @@ def safe_goto(page, url):
     """Open a URL with retries and exponential backoff."""
     for attempt in range(1, RETRIES + 1):
         try:
-            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            page.goto(url, wait_until="domcontentloaded", timeout=PAGE_LOAD_TIMEOUT_MS)
             settle(page, 15000)
             return True
         except Exception as e:
@@ -383,7 +351,7 @@ class Store:
 
     def __init__(self, scraper):
         self.scraper = scraper
-        self.path = f"{scraper.name}_jobs.csv"
+        self.path = out_path(f"{scraper.name}_jobs.csv")
 
     def _read(self):
         if not os.path.exists(self.path):
@@ -392,7 +360,7 @@ class Store:
         df = df.rename(columns=LEGACY_COLUMNS)
         df = df.loc[:, ~df.columns.duplicated()]
         if "experience_text" in df.columns and "min_experience" not in df.columns:
-            parsed = df["experience_text"].apply(parse_experience)     # old Tech Mahindra file
+            parsed = df["experience_text"].apply(parse_experience)     # very old files
             df["min_experience"] = [p[0] for p in parsed]
             df["max_experience"] = [p[1] for p in parsed]
         for col in COLUMNS:
@@ -444,7 +412,7 @@ class Scraper:
     """Base class. A scraper only has to implement run(done, emit)."""
     name = ""             # used for the source column and the CSV file name
     key = "job_id"        # column that uniquely identifies a job (for resume / dedupe)
-    days_back = None      # date filter (None = off)
+    days_back = None      # date filter (set from config.DAYS_BACK in run_one)
     headless = HEADLESS
     server_search = True  # True = the site can search by keyword itself (run once per keyword)
 
@@ -461,15 +429,24 @@ class Scraper:
         return bool(row.get("description"))
 
     def accept(self, row):
-        """Keyword + date filters, same for every site. Also records which keyword matched."""
+        """Keyword, exclude, date, city and experience filters - same for every site."""
         hit = find_keyword(row["title"], row["skills"],
                            row["description"] if MATCH_DESCRIPTION else "")
         if hit is None:
             self.bump("no keyword match")
             return False
+        if is_excluded(row["title"]):
+            self.bump("excluded keyword")
+            return False
         row["keyword"] = hit
         if not is_recent(row["posted_date"], self.days_back):
             self.bump(f"older than {self.days_back} days")
+            return False
+        if not matches_city(row["location"]):
+            self.bump("other city")
+            return False
+        if not experience_ok(row["min_experience"]):
+            self.bump("needs more experience")
             return False
         return True
 
@@ -527,6 +504,7 @@ class CapgeminiScraper(Scraper):
 
     def run(self, done, emit, keyword=None):
         self.keyword = keyword
+        max_pages = self.cfg.get("max_pages")
         page, total, seen_rows = 1, None, 0
         while True:
             payload = self.fetch_page(page)
@@ -548,6 +526,9 @@ class CapgeminiScraper(Scraper):
             print(f"  Page {page}: {len(jobs)} jobs ({seen_rows} seen)")
             if total and seen_rows >= total:
                 break
+            if max_pages and page >= max_pages:
+                print(f"  Reached max_pages ({max_pages}).")
+                break
             page += 1
             time.sleep(1.5)
 
@@ -567,7 +548,6 @@ class ListingScraper(Scraper):
     def __init__(self, cfg):
         self.cfg = cfg
         self.keyword = None
-        self.days_back = cfg.get("days_back")
 
     # -- step 1: links --
     def page_url(self, n):
@@ -617,8 +597,8 @@ class ListingScraper(Scraper):
         f = self.extract(page, url)
         if f is None:
             return None
-        if INDIA_ONLY and not is_india(f["countries"], f["location"]):
-            self.bump("not India")
+        if COUNTRY_ONLY and not is_country(f["countries"], f["location"]):
+            self.bump(f"not {COUNTRY}")
             return None
         row = make_row(self.name, job_id=f["job_id"], title=f["title"], location=f["location"],
                        posted_date=f["posted"], job_link=url, description=f["description"])
@@ -776,243 +756,236 @@ class HexawareScraper(ListingScraper):
                 "description": description, "posted": posted}
 
 
-# ---------------------------- Tech Mahindra -----------------------------
-JS_CARDS = r"""
-() => {
-  const ok = el => { const t = el.innerText || ''; return /Skill/i.test(t) && /Experience/i.test(t) && /Location/i.test(t); };
-  const sel = 'td, div, li, article';
-  const all = [...document.querySelectorAll(sel)].filter(ok);
-  const cards = all.filter(el => ![...el.querySelectorAll(sel)].some(ok));
-  return cards.map(el => {
-    const code = el.querySelector('input[id$="HdnJobCode"]');
-    return { text: el.innerText || '', code: code ? code.value : '' };
-  });
-}
-"""
-JS_NUMS = r"""
-() => [...document.querySelectorAll('a')].map(a => (a.innerText || '').trim())
-        .filter(t => /^\d+$/.test(t)).map(Number)
-"""
-
-
-class TechMahindraScraper(Scraper):
+# -------------------------------- eClerx --------------------------------
+class EclerxScraper(Scraper):
     """
-    Old ASP.NET site: job cards on a paged list, details open by clicking APPLY.
-    Flow per list page: read cards -> open each new job for its Job Summary -> click next page.
+    Oracle HCM REST API (plain requests):
+      1. list every opening (findReqs finder, newest first; the site's keyword search is used)
+      2. keep only wanted cities / dates, then open each job's detail record
+      3. build the row (skills + experience are worked out from the description text)
     """
-    name = "techmahindra"
+    name = "eclerx"
     key = "job_id"
-    server_search = False     # site has no keyword URL: scrape the lists, filter locally
 
-    def __init__(self, cfg=TECHMAHINDRA):
+    def __init__(self, cfg=ECLERX):
         self.cfg = cfg
-        self.headless = cfg["headless"]
-        self.mode = None          # how details open: "tab" (new tab) or "same" (same page)
+        self.api = f"{cfg['host']}/hcmRestApi/resources/latest"
+        self.headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
 
-    # ---- reading cards ----
+    # ---- small helpers ----
     @staticmethod
-    def parse_card(c):
-        lines = [l.strip() for l in c["text"].split("\n") if l.strip()]
-        lines = [l for l in lines if l.upper() not in ("APPLY/SHORTLIST", "APPLY", "SHORTLIST")]
-        if lines and lines[0].upper() in ("IT", "BPS"):
-            lines = lines[1:]
-        t = " ".join(lines)
-        skills = re.search(r"Skill(?:s| Set)\s*:\s*(.*?)\s*Experience", t, re.I)
-        exp = re.search(r"Experience\s*:\s*(.*?)\s*Location", t, re.I)
-        loc = re.search(r"Location\s*:\s*(.*)$", t, re.I)
-        return {
-            "title": clean_text(lines[0]) if lines else "",
-            "experience": clean_text(exp.group(1)) if exp else "",
-            "skills": clean_text(skills.group(1)) if skills else "",
-            "location": clean_text(loc.group(1)) if loc else "",
-            "code": c["code"].strip(),
-        }
+    def first(d, *keys):
+        for k in keys:
+            v = d.get(k)
+            if v not in (None, "", [], {}):
+                return v
+        return ""
 
-    def to_row(self, card, summary=""):
-        job_id = card["code"]
-        if not job_id:     # no code on the card -> make a stable id from its text
-            raw = f"{card['title']}|{card['skills']}|{card['experience']}|{card['location']}"
-            job_id = "nocode-" + hashlib.md5(raw.encode("utf-8")).hexdigest()[:10]
-        return make_row(self.name, job_id=job_id, title=card["title"], location=card["location"],
-                        experience_text=card["experience"], skills=card["skills"],
-                        job_link=self.cfg["detail_url"], description=summary)
-
-    # ---- paging ----
     @staticmethod
-    def go_next(page, visited):
-        nums = sorted(n for n in set(page.evaluate(JS_NUMS)) if n not in visited)
-        if nums:
-            visited.add(nums[0])
-            label = str(nums[0])
-            page.get_by_role("link", name=label, exact=True).first.click()
-            return label
-        for label in (">>", "Next", ">"):
-            link = page.get_by_role("link", name=label, exact=True)
-            if link.count():
-                link.first.click()
-                return label
+    def parse_date(text):
+        if not text:
+            return None
+        m = re.search(r"\d{4}-\d{2}-\d{2}", str(text))
+        if m:
+            return datetime.strptime(m.group(), "%Y-%m-%d")
+        for fmt in ("%d-%b-%Y", "%b %d, %Y", "%d/%m/%Y", "%m/%d/%Y"):
+            try:
+                return datetime.strptime(str(text).strip(), fmt)
+            except ValueError:
+                pass
         return None
 
     @staticmethod
-    def replay(page, url, nav_path):
-        """Go back to the list page we were on (list pages are not separate URLs)."""
-        page.goto(url, wait_until="domcontentloaded")
-        settle(page)
-        time.sleep(2)
-        for label in nav_path:
-            page.get_by_role("link", name=label, exact=True).first.click()
-            settle(page)
-            time.sleep(1.5)
-
-    # ---- job details ----
-    @staticmethod
-    def apply_button(page, code):
-        inp = page.locator(f'input[id$="HdnJobCode"][value="{code}"]')
-        card = page.locator("div", has=inp).filter(has_text=re.compile("apply", re.I)).last
-        return card.locator("a:has-text('APPLY'), button:has-text('APPLY'), "
-                            "input[value*='APPLY' i]").first
-
-    @staticmethod
-    def parse_detail(dp):
-        body = clean_text(dp.inner_text("body"))
-        m = re.search(r"Job Summary\s*(.*)", body)
-        summary = m.group(1) if m else ""
-        summary = re.split(r"\s(?:Why TechM|Terms of Use|© ?20)", summary)[0]
-        return summary[:6000]
-
-    def fetch_detail(self, ctx, page, code, url, nav_path):
-        btn = self.apply_button(page, code)
-        if btn.count() == 0:
+    def html_to_text(raw):
+        """HTML -> text that keeps line breaks and '- ' bullets (needed to find skills)."""
+        if not raw:
             return ""
-        dp = page
-        if self.mode in (None, "tab"):
-            try:
-                with ctx.expect_page(timeout=5000 if self.mode is None else 20000) as pi:
-                    btn.click()
-                dp = pi.value
-                self.mode = "tab"
-            except Exception:
-                if self.mode == "tab":
-                    return ""
-                self.mode = "same"
-                dp = page
-        else:
-            btn.click()
+        soup = BeautifulSoup(str(raw), "html.parser")
+        for li in soup.find_all("li"):
+            li.insert_before("\n- ")
+        for br in soup.find_all(["br", "p", "div", "h1", "h2", "h3", "h4", "tr"]):
+            br.insert_after("\n")
+        text = soup.get_text("")
+        text = re.sub(r"[ \t\xa0]+", " ", text)
+        text = re.sub(r"\n\s*\n+", "\n", text)
+        return text.strip()
 
-        try:
-            dp.wait_for_load_state("domcontentloaded")
-        except Exception:
-            pass
-        settle(dp, 10000)
-        try:
-            dp.wait_for_selector("text=Job Summary", timeout=25000)
-        except Exception:
-            pass
-        time.sleep(1)
-        summary = self.parse_detail(dp)
+    @staticmethod
+    def find_experience(*texts):
+        blob = " ".join(t for t in texts if t)
+        m = re.search(r"(\d{1,2})\s*(?:-|–|to)\s*(\d{1,2})\s*\+?\s*(?:years|yrs|year)", blob, re.I)
+        if m:
+            return f"{m.group(1)}-{m.group(2)} years"
+        m = re.search(r"(\d{1,2})\s*\+\s*(?:years|yrs|year)", blob, re.I)
+        if m:
+            return f"{m.group(1)}+ years"
+        m = re.search(r"(?:minimum|at least|min\.?)\s*(?:of\s*)?(\d{1,2})\s*(?:years|yrs|year)", blob, re.I)
+        if m:
+            return f"{m.group(1)}+ years"
+        m = re.search(r"(\d{1,2})\s*(?:years|yrs|year)", blob, re.I)
+        return f"{m.group(1)} years" if m else ""
 
-        if dp is page:                       # opened in the same tab -> go back to the list
-            try:
-                page.go_back(wait_until="domcontentloaded", timeout=30000)
-                settle(page)
-            except Exception:
-                pass
-            time.sleep(1)
-            on_list = page.locator(f'input[id$="HdnJobCode"][value="{code}"]').count() > 0
-            if not on_list or "JobDetails" in page.url:
-                self.replay(page, url, nav_path)
-        else:
-            dp.close()
-        return summary
-
-    def fetch_with_retry(self, ctx, page, code, url, nav_path):
-        for attempt in range(1, RETRIES + 1):
-            summary = ""
-            try:
-                summary = self.fetch_detail(ctx, page, code, url, nav_path)
-            except Exception as e:
-                print(f"    attempt {attempt} error: {str(e)[:80]}")
-                try:
-                    self.replay(page, url, nav_path)
-                except Exception:
-                    pass
-            if summary:
-                return summary
-            print(f"    attempt {attempt}: summary empty, retrying...")
-            on_list = page.locator(f'input[id$="HdnJobCode"][value="{code}"]').count() > 0
-            if "JobDetails" in page.url or not on_list:
-                try:
-                    self.replay(page, url, nav_path)
-                except Exception:
-                    pass
-            time.sleep(2)
+    @staticmethod
+    def find_skills(text):
+        """'Skills: a, b' on one line, or the bullet lines under a 'Skills' heading."""
+        stop = ("responsibilit", "qualification", "benefit", "about", "what we", "who we",
+                "education", "apply", "experience")
+        lines = [l.strip() for l in text.splitlines() if l.strip()]
+        for i, line in enumerate(lines):
+            low = line.lower().rstrip(":").strip()
+            if len(low) < 70 and "skill" in low:
+                if ":" in line and line.split(":", 1)[1].strip():
+                    return line.split(":", 1)[1].strip()
+                picked = []
+                for nxt in lines[i + 1:i + 10]:
+                    if nxt.endswith(":") or any(nxt.lower().startswith(x) for x in stop):
+                        break
+                    picked.append(nxt.lstrip("-•* ").strip())
+                if picked:
+                    return "; ".join(picked)
         return ""
 
-    # ---- main loop ----
-    def scrape_list(self, ctx, page, url, done, emit, seen):
-        print(f"\n  == Tech Mahindra list: {url}")
-        page.goto(url, wait_until="domcontentloaded")
-        settle(page, 15000)
-        time.sleep(3)
-        for txt in ("Accept", "Accept All", "I Agree"):
+    def match_cities(self, location_text):
+        low = (location_text or "").lower()
+        return [c for c, words in self.cfg["cities"].items() if any(w in low for w in words)]
+
+    def listing_locations(self, j):
+        parts = [str(self.first(j, "PrimaryLocation", "Location"))]
+        for sec in j.get("secondaryLocations") or []:
+            parts.append(str(self.first(sec, "Name", "LocationName", "PrimaryLocation")))
+        return " | ".join(p for p in parts if p)
+
+    # ---- API ----
+    def get_json(self, url, params, retries=4):
+        last = None
+        for attempt in range(retries):
             try:
-                b = page.get_by_role("button", name=txt)
-                if b.count():
-                    b.first.click()
-                    time.sleep(1)
-                    break
-            except Exception:
-                pass
+                r = requests.get(url, params=params, headers=self.headers, timeout=60)
+                if r.status_code == 200:
+                    return r.json()
+                last = f"HTTP {r.status_code}: {r.text[:200]}"
+            except (requests.RequestException, ValueError) as e:
+                last = str(e)
+            time.sleep(2 * (attempt + 1))
+        raise RuntimeError(last)
 
-        visited, nav_path, stale = {1}, [], 0
-        for step in range(self.cfg["max_pages"]):
-            cards = page.evaluate(JS_CARDS)
-            new_cards = []
-            for c in cards:
-                card = self.parse_card(c)
-                k = card["code"] or (card["title"], card["skills"], card["experience"], card["location"])
-                if not card["title"] or k in seen:
+    def list_page(self, offset, keyword):
+        parts = [f"siteNumber={self.cfg['site']}"]
+        kw = (keyword or "").replace('"', " ").replace(",", " ").strip()
+        if kw:
+            parts.append(f'keyword="{kw}"')
+        parts += [f"limit={self.cfg['page_size']}", f"offset={offset}", "sortBy=POSTING_DATES_DESC"]
+        params = {"onlyData": "true", "finder": "findReqs;" + ",".join(parts),
+                  "expand": "requisitionList.secondaryLocations"}
+        url = f"{self.api}/recruitingCEJobRequisitions"
+        try:
+            return self.get_json(url, params)
+        except RuntimeError:
+            params.pop("expand")                    # some tenants reject the expand
+            return self.get_json(url, params)
+
+    def fetch_all_listings(self, keyword):
+        """Walk every page. Next offset = jobs actually received, so a short page skips nothing."""
+        jobs, seen, offset, total, pages = [], set(), 0, None, 0
+        max_pages = self.cfg.get("max_pages")
+        while True:
+            try:
+                data = self.list_page(offset, keyword)
+            except RuntimeError as e:
+                if offset == 0 and keyword:         # keyword search rejected -> list everything
+                    print(f"  keyword search failed ({str(e)[:80]}); listing all jobs instead")
+                    keyword = None
                     continue
-                seen.add(k)
-                new_cards.append(card)
-
-            # decide which new cards still need work
-            todo = []
-            for card in new_cards:
-                if card["code"] and card["code"] in done:
-                    continue
-                if find_keyword(card["title"], card["skills"]) is None:
-                    continue                       # skip the slow detail fetch for other roles
-                todo.append(card)
-            print(f"  step {step + 1}: {len(cards)} cards, {len(new_cards)} new, "
-                  f"{len(todo)} to save")
-
-            for card in todo:
-                summary = ""
-                if self.cfg["fetch_details"] and card["code"]:
-                    summary = self.fetch_with_retry(ctx, page, card["code"], url, nav_path)
-                row = self.to_row(card, summary)
-                print(f"    {row['title']} | summary {len(summary)} chars")
-                if self.accept(row):
-                    emit(row)
-
-            if not cards:
+                print(f"  [warn] list page at offset {offset} failed ({str(e)[:80]}); "
+                      f"using the {len(jobs)} jobs received so far")
                 break
-            stale = stale + 1 if not new_cards else 0
-            if stale >= 2:
+            pages += 1
+            item = (data.get("items") or [{}])[0]
+            batch = item.get("requisitionList") or []
+            if total is None:
+                total = item.get("TotalJobsCount", len(batch))
+            for j in batch:
+                jid = str(self.first(j, "Id", "RequisitionId"))
+                if jid not in seen:
+                    seen.add(jid)
+                    jobs.append(j)
+            print(f"  fetched {len(jobs)} / {total}")
+            if not batch:
                 break
-            label = self.go_next(page, visited)
-            if not label:
+            offset += len(batch)
+            if offset >= (total or 0):
                 break
-            nav_path.append(label)
-            settle(page)
-            time.sleep(2)
+            if max_pages and pages >= max_pages:
+                print(f"  Reached max_pages ({max_pages}).")
+                break
+            time.sleep(0.5)
+        return jobs
 
+    def fetch_detail(self, job_id):
+        params = {"onlyData": "true", "expand": "all",
+                  "finder": f'ById;Id="{job_id}",siteNumber={self.cfg["site"]}'}
+        data = self.get_json(f"{self.api}/recruitingCEJobRequisitionDetails", params)
+        items = data.get("items") or []
+        return items[0] if items else {}
+
+    # ---- main ----
     def run(self, done, emit, keyword=None):
-        seen = set()
-        with browser_page(self.headless, timeout=90000) as (ctx, page):
-            for url in self.cfg["start_urls"]:
-                self.scrape_list(ctx, page, url, done, emit, seen)
+        cfg = self.cfg
+        listings = self.fetch_all_listings(keyword)
+        cutoff = datetime.now() - timedelta(days=self.days_back) if self.days_back else None
+
+        # cheap filters first (city, date, already saved) - no detail request needed
+        candidates = []
+        for j in listings:
+            job_id = str(self.first(j, "Id", "RequisitionId"))
+            if job_id in done:
+                continue
+            loc = self.listing_locations(j)
+            if cfg["cities"]:
+                if not self.match_cities(loc):
+                    self.bump("other city")
+                    continue
+            elif COUNTRY_ONLY and not is_country([], loc):
+                self.bump(f"not {COUNTRY}")
+                continue
+            posted = self.parse_date(self.first(j, "PostedDate", "PostingStartDate"))
+            if cutoff and posted and posted < cutoff:
+                self.bump(f"older than {self.days_back} days")
+                continue
+            candidates.append((job_id, j, loc, posted))
+        print(f"  {len(candidates)} jobs to open for details")
+
+        for n, (job_id, j, loc, posted) in enumerate(candidates, 1):
+            title = str(self.first(j, "Title", "Name"))
+            try:
+                d = self.fetch_detail(job_id)
+            except RuntimeError as e:
+                print(f"  [{n}/{len(candidates)}] detail error for {job_id} {title}: {str(e)[:80]}")
+                d = {}
+            desc = self.html_to_text(self.first(d, "ExternalDescriptionStr", "Description",
+                                                "ShortDescriptionStr")
+                                     or self.first(j, "ShortDescriptionStr"))
+            qual = self.html_to_text(self.first(d, "ExternalQualificationsStr", "Qualifications"))
+            resp = self.html_to_text(self.first(d, "ExternalResponsibilitiesStr", "Responsibilities"))
+            skills = self.html_to_text(self.first(d, "Skills", "RequiredSkills"))
+            for section in (desc, qual, resp):          # search each section on its own
+                if skills:
+                    break
+                skills = self.find_skills(section)
+            if not posted:
+                posted = self.parse_date(self.first(d, "ExternalPostedStartDate", "PostedDate"))
+
+            row = make_row(self.name, job_id=job_id, title=title, location=loc,
+                           experience_text=self.find_experience(qual, desc, resp, title),
+                           skills=skills,
+                           posted_date=posted.strftime("%Y-%m-%d") if posted else "",
+                           job_link=f"{cfg['host']}/hcmUI/CandidateExperience/en/sites/"
+                                    f"{cfg['site']}/job/{job_id}",
+                           description=clean_text(" ".join(x for x in (desc, resp, qual) if x)))
+            if self.accept(row):
+                emit(row)
+                print(f"  [{n}/{len(candidates)}] {title[:42]:43} {loc[:24]:25} {row['posted_date']}")
+            time.sleep(cfg["delay"])
 
 
 # ------------------------------ Birlasoft -------------------------------
@@ -1038,7 +1011,6 @@ class BirlasoftScraper(Scraper):
 
     def __init__(self, cfg=BIRLASOFT):
         self.cfg = cfg
-        self.days_back = cfg["days_back"]
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
 
@@ -1193,7 +1165,8 @@ class BirlasoftScraper(Scraper):
                 print(f"  [skip] {job['url']} -> {e}")
                 continue
             location = d["location"] or job["location"]
-            if INDIA_ONLY and "INDIA" not in location.upper():
+            if COUNTRY_ONLY and COUNTRY.upper() not in location.upper():
+                self.bump(f"not {COUNTRY}")
                 continue
             job_id = d["job_id"] or (re.search(r"/(\d+)/?$", job["url"]) or [None, ""])[1]
             row = make_row(self.name, job_id=job_id, title=job["title"], location=location,
@@ -1209,12 +1182,13 @@ class BirlasoftScraper(Scraper):
 # ============================== 5. DATABASE ==============================
 class Database:
     """
-    SQLite database (jobs.db). Same rows as the CSV files.
+    SQLite database. Same rows as the CSV files.
     PRIMARY KEY (source, job_id): saving the same job again updates it, never duplicates it.
     """
     INT_COLS = ("min_experience", "max_experience")
 
     def __init__(self, path=DB_PATH, table=DB_TABLE):
+        self.path = path
         self.table = table
         self.conn = sqlite3.connect(path)
         col_defs = ", ".join(f"{c} {'INTEGER' if c in self.INT_COLS else 'TEXT'}" for c in COLUMNS)
@@ -1249,12 +1223,24 @@ class Database:
         self.conn.close()
 
 
+class NoDatabase:
+    """Used when SAVE_TO_SQL = False: same methods, does nothing."""
+    def upsert(self, rows):
+        pass
+
+    def count(self):
+        return 0
+
+    def close(self):
+        pass
+
+
 # ================================ 6. MAIN ================================
 SCRAPERS = {
     "capgemini": CapgeminiScraper,
     "hexaware": HexawareScraper,
     "pwc": PwCScraper,
-    "techmahindra": TechMahindraScraper,
+    "eclerx": EclerxScraper,
     "birlasoft": BirlasoftScraper,
 }
 
@@ -1262,7 +1248,7 @@ SCRAPERS = {
 def run_one(name, keywords, db, limit=None, days=None):
     """One site: resume -> search each keyword -> save every row to CSV + SQL -> dedupe."""
     scraper = SCRAPERS[name]()
-    scraper.days_back = days                    # your answer replaces each site's default
+    scraper.days_back = days                    # DAYS_BACK from config.py
     store = Store(scraper)
     old = store.prepare()
     db.upsert(old.to_dict("records"))           # make sure SQL has everything the CSV has
@@ -1279,14 +1265,14 @@ def run_one(name, keywords, db, limit=None, days=None):
         if limit and count["new"] >= limit:
             raise LimitReached()
 
-    # sites with their own search run once per keyword; Tech Mahindra runs once (local filter)
+    # sites with their own search run once per keyword; a scraper with server_search=False runs once
     terms = keywords if scraper.server_search else [None]
     try:
         for term in terms:
             print(f"  --- searching: {term or ', '.join(keywords)} ---")
             scraper.run(done, emit, term)
     except LimitReached:
-        print(f"  Reached --limit {limit}, stopping this site.")
+        print(f"  Reached the limit of {limit} new jobs, stopping this site.")
     except Exception as e:                      # one site failing must not stop the others
         print(f"  [{name} failed] {type(e).__name__}: {e}")
     finally:
@@ -1301,112 +1287,165 @@ def run_one(name, keywords, db, limit=None, days=None):
 def merge_all(names):
     frames = []
     for name in names:
-        path = f"{name}_jobs.csv"
+        path = out_path(f"{name}_jobs.csv")
         if os.path.exists(path):
             frames.append(pd.read_csv(path, dtype=str, encoding="utf-8-sig").fillna(""))
     if not frames:
         print("Nothing to merge.")
         return
+    merged_path = out_path(MERGED_CSV)
     merged = pd.concat(frames, ignore_index=True)[COLUMNS]
     merged = merged.drop_duplicates(subset=["source", "job_id"], keep="last")
     try:
-        merged.to_csv(MERGED_CSV, index=False, encoding="utf-8-sig")
+        merged.to_csv(merged_path, index=False, encoding="utf-8-sig")
     except PermissionError:
-        raise SystemExit(f"Close {MERGED_CSV} in Excel first, then run again.")
-    print(f"\nMerged {len(merged)} jobs -> {MERGED_CSV}")
+        raise SystemExit(f"Close {merged_path} in Excel first, then run again.")
+    print(f"\nMerged {len(merged)} jobs -> {merged_path}")
     print(merged["source"].value_counts().to_string())
 
 
-# Names you may type for each company (spaces/case/dashes are ignored)
+# Names accepted by the optional -c flag (spaces/case/dashes are ignored)
 COMPANY_ALIASES = {
     "capgemini": "capgemini", "cap": "capgemini", "gemini": "capgemini",
     "hexaware": "hexaware",
     "birlasoft": "birlasoft", "bsoft": "birlasoft",
     "pwc": "pwc", "pricewaterhousecoopers": "pwc",
-    "techmahindra": "techmahindra", "techm": "techmahindra", "tm": "techmahindra",
+    "eclerx": "eclerx", "clerx": "eclerx",
 }
 
 
 def resolve_company(text):
-    """'Tech Mahindra' / 'techm' / 'PwC' -> internal name, or None if unknown. 'all' -> 'all'."""
+    """'eClerx' / 'PwC' -> internal name, or None if unknown. 'all' -> 'all'."""
     key = re.sub(r"[^a-z]", "", (text or "").lower())
     return "all" if key in ("all", "everything") else COMPANY_ALIASES.get(key)
 
 
-def ask_company():
-    """Keep asking until a valid company name is typed."""
-    options = "PwC / Tech Mahindra / Capgemini / Hexaware / Birlasoft / all"
-    while True:
-        name = resolve_company(input(f"Company to scrape ({options}): "))
-        if name:
-            return name
-        print("  Sorry, I do not know that company. Please type one of the options.")
+def to_keyword_list(value):
+    """Accept a list ["a", "b"] or a string "a, b" -> clean list of keywords."""
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    return [str(k).strip() for k in items if str(k).strip()]
 
 
-def ask_days():
-    """Ask how many days back to collect. Enter (or 0) = no date limit. Returns int or None."""
-    while True:
-        text = input("How many days back? (e.g. 7 = last 7 days, press Enter for all jobs): ").strip()
-        if text in ("", "0"):
-            return None
-        if text.isdigit():
-            return int(text)
-        print("  Please type a whole number like 7 or 30, or just press Enter.")
+def to_company_list(value):
+    """
+    SELECTED_COMPANIES (list, or a "pwc, eclerx" string) -> (internal names, unknown names).
+    "all" anywhere in the list selects every company. Duplicates are removed, order kept.
+    """
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    names, unknown = [], []
+    for item in items:
+        text = str(item).strip()
+        if not text:
+            continue
+        name = resolve_company(text)
+        if name is None:
+            unknown.append(text)
+        elif name == "all":
+            names.extend(SCRAPERS)
+        else:
+            names.append(name)
+    return list(dict.fromkeys(names)), unknown
+
+
+def check_config():
+    """Stop with a clear message if config.py has a mistake."""
+    errors = []
+    if not isinstance(SELECTED_COMPANIES, (list, tuple, str)):
+        errors.append('SELECTED_COMPANIES must be a list, e.g. ["capgemini", "eclerx"].')
+    else:
+        names, unknown = to_company_list(SELECTED_COMPANIES)
+        if unknown:
+            errors.append(f"SELECTED_COMPANIES has unknown names {unknown}. "
+                          f"Use: {', '.join(SCRAPERS)} or all")
+        elif not names:
+            errors.append("SELECTED_COMPANIES is empty. Add at least one company, "
+                          'e.g. ["capgemini"].')
+    if not to_keyword_list(CONFIG_KEYWORDS):
+        errors.append("KEYWORDS is empty. Add at least one job role, e.g. ['data engineer'].")
+    if DAYS_BACK is not None and (not isinstance(DAYS_BACK, int) or DAYS_BACK < 0):
+        errors.append("DAYS_BACK must be a whole number like 7 or 30, or None for all jobs.")
+    if MY_EXPERIENCE_YEARS is not None and not isinstance(MY_EXPERIENCE_YEARS, (int, float)):
+        errors.append("MY_EXPERIENCE_YEARS must be a number like 3, or None.")
+    if MAX_JOBS_PER_COMPANY is not None and (not isinstance(MAX_JOBS_PER_COMPANY, int)
+                                             or MAX_JOBS_PER_COMPANY < 1):
+        errors.append("MAX_JOBS_PER_COMPANY must be a whole number like 5, or None.")
+    if CITIES is not None and not isinstance(CITIES, dict):
+        errors.append('CITIES must be None or a dict like {"Chennai": ["chennai"]}.')
+    if MIN_DELAY > MAX_DELAY:
+        errors.append("MIN_DELAY must not be bigger than MAX_DELAY.")
+    if errors:
+        raise SystemExit("Please fix config.py:\n  - " + "\n  - ".join(errors))
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Scrape jobs from one company career site.")
-    ap.add_argument("-c", "--company",
-                    help="company name: pwc, techmahindra, capgemini, hexaware, birlasoft or all")
-    ap.add_argument("-k", "--keyword",
-                    help='job role / keyword, e.g. "data engineer" (comma-separate for several)')
-    ap.add_argument("-d", "--days", type=int, default=None,
-                    help="only jobs posted in the last N days (0 = no date limit)")
-    ap.add_argument("--limit", type=int, default=None,
-                    help="stop after N new jobs per company (for testing)")
+    # Optional one-off overrides. With no flags, everything comes from config.py.
+    ap = argparse.ArgumentParser(description="Scrape jobs. All settings are in config.py.")
+    ap.add_argument("-c", "--company", help="override SELECTED_COMPANIES, e.g. pwc or 'pwc, eclerx' or all")
+    ap.add_argument("-k", "--keyword", help='override KEYWORDS, e.g. "data engineer, python"')
+    ap.add_argument("-d", "--days", type=int, default=None, help="override DAYS_BACK (0 = all)")
+    ap.add_argument("--limit", type=int, default=None, help="override MAX_JOBS_PER_COMPANY")
     args = ap.parse_args()
 
-    # 1. company
+    check_config()
+    if OUTPUT_DIR:
+        os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+    # 1. companies
     if args.company:
-        company = resolve_company(args.company)
-        if not company:
-            ap.error(f"unknown company '{args.company}'. Choose: pwc, techmahindra, "
-                     f"capgemini, hexaware, birlasoft or all")
+        names, unknown = to_company_list(args.company)
+        if unknown:
+            ap.error(f"unknown company {unknown}. Choose: {', '.join(SCRAPERS)} or all")
     else:
-        company = ask_company()
-    names = list(SCRAPERS) if company == "all" else [company]
+        names, _ = to_company_list(SELECTED_COMPANIES)    # only these run, others are skipped
+    if not names:
+        raise SystemExit("No company selected. Add at least one name to SELECTED_COMPANIES "
+                         "in config.py.")
+    skipped = [n for n in SCRAPERS if n not in names]
 
-    # 2. keyword(s)
-    text = args.keyword or input("Job role / keyword (comma separated for several): ")
-    KEYWORDS[:] = [k.strip() for k in text.split(",") if k.strip()]
-    if not KEYWORDS:
-        raise SystemExit("No keyword entered - nothing to search.")
-    # 3. how many days back
-    days = (args.days or None) if args.days is not None else ask_days()
-    print(f"\nCompany: {', '.join(names)}  |  Searching for: {', '.join(KEYWORDS)}  |  "
-          f"Days: {days if days else 'all'}")
+    # 2. keywords
+    KEYWORDS[:] = to_keyword_list(args.keyword) if args.keyword else to_keyword_list(CONFIG_KEYWORDS)
 
-    # 3. run only the chosen scraper(s); every job goes to CSV and SQL
-    db = Database()
+    # 3. days back
+    days = args.days if args.days is not None else DAYS_BACK
+    days = days or None                         # 0 / None = no date limit
+
+    # 4. limit
+    limit = args.limit if args.limit is not None else MAX_JOBS_PER_COMPANY
+
+    skipped_text = f"  |  Skipped: {', '.join(skipped)}" if skipped else ""
+    print(f"\nCountry: {COUNTRY}  |  Companies: {', '.join(names)}{skipped_text}")
+    print(f"Searching for: {', '.join(KEYWORDS)}  |  Days: {days if days else 'all'}"
+          f"{f'  |  Limit: {limit} per company' if limit else ''}")
+    if EXCLUDE_KEYWORDS:
+        print(f"Excluding titles with: {', '.join(EXCLUDE_KEYWORDS)}")
+    if CITIES:
+        print(f"Cities: {', '.join(CITIES)}")
+    if MY_EXPERIENCE_YEARS is not None:
+        print(f"Your experience: {MY_EXPERIENCE_YEARS} years")
+
+    # 5. run the chosen scrapers; every job goes to CSV (and SQL if switched on)
+    db = Database(out_path(DB_PATH), DB_TABLE) if SAVE_TO_SQL else NoDatabase()
     try:
-        total = sum(run_one(name, KEYWORDS, db, args.limit, days) for name in names)
+        total = sum(run_one(name, KEYWORDS, db, limit, days) for name in names)
 
         if total == 0:                      # nothing found: maybe a typo? offer a fix
             fixed = suggest_keywords()
             if [f.lower() for f in fixed] != [k.lower() for k in KEYWORDS]:
                 print(f"\nNo jobs matched. Did you mean: {', '.join(fixed)} ?")
-                try:
-                    answer = input("Search again with that? [Y/n]: ").strip().lower()
-                except EOFError:
-                    answer = "n"
-                if answer in ("", "y", "yes"):
+                if AUTO_RETRY_WITH_SUGGESTION:
+                    print("Searching again with the corrected keywords "
+                          "(AUTO_RETRY_WITH_SUGGESTION = True).")
                     KEYWORDS[:] = fixed
-                    total = sum(run_one(name, KEYWORDS, db, args.limit, days) for name in names)
+                    total = sum(run_one(name, KEYWORDS, db, limit, days) for name in names)
+                else:
+                    print("Update KEYWORDS in config.py if this is what you meant.")
             if total == 0:
                 print("\nStill 0 jobs. Try a shorter keyword (e.g. 'data' or 'python'), or "
                       "check the 'skipped:' lines above to see why jobs were dropped.")
         merge_all(list(SCRAPERS))
-        print(f"SQL database: {DB_PATH} (table '{DB_TABLE}') now has {db.count()} jobs")
+        if SAVE_TO_SQL:
+            print(f"SQL database: {out_path(DB_PATH)} (table '{DB_TABLE}') "
+                  f"now has {db.count()} jobs")
     finally:
         db.close()
 
